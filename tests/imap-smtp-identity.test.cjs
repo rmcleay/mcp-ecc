@@ -14,6 +14,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 
 const sent = [];
+const appended = [];
 const nodemailerStub = {
   createTransport: () => ({
     sendMail: async (options) => {
@@ -24,9 +25,29 @@ const nodemailerStub = {
   }),
 };
 
+class ImapFlowStub {
+  constructor() {
+    this.usable = true;
+    this.authenticated = true;
+    this.capabilities = new Set();
+  }
+  on() {}
+  async connect() {}
+  async logout() {}
+  close() {}
+  async list() {
+    return [{ path: 'Sent', name: 'Sent', specialUse: '\\Sent', flags: new Set() }];
+  }
+  async append(path, content, flags) {
+    appended.push({ path, content, flags });
+    return { destination: path };
+  }
+}
+
 const originalLoad = Module._load;
 Module._load = function (request, ...rest) {
   if (request === 'nodemailer') return nodemailerStub;
+  if (request === 'imapflow') return { ImapFlow: ImapFlowStub };
   return originalLoad.call(this, request, ...rest);
 };
 const { ImapSmtpProvider } = require('../packages/providers/imap-smtp/dist/index.js');

@@ -11,7 +11,7 @@ import type { StorageAdapter, Account, ProviderName } from '@mcp-ecc/core';
 import { GoogleProvider } from '@mcp-ecc/provider-google';
 import { MicrosoftProvider } from '@mcp-ecc/provider-microsoft';
 import { ZohoProvider } from '@mcp-ecc/provider-zoho';
-import { ImapSmtpProvider } from '@mcp-ecc/provider-imap-smtp';
+import { ImapSmtpProvider, clampMaxBodyChars, clampSnippetLength, htmlToPlainText, makeSnippet } from '@mcp-ecc/provider-imap-smtp';
 import { CalDAVProvider } from '@mcp-ecc/provider-caldav';
 import { CardDAVProvider } from '@mcp-ecc/provider-carddav';
 
@@ -19,6 +19,96 @@ interface ProviderInstances {
   mail: any;
   calendar: any;
   contacts: any;
+}
+
+function formatMailListItem(
+  msg: any,
+  defaultFolder: string,
+  includeBody: boolean,
+  snippetLength: number
+): Record<string, unknown> {
+  if (includeBody) return msg;
+
+  const snippet =
+    msg.body || msg.htmlBody
+      ? makeSnippet(msg.body, msg.htmlBody, snippetLength)
+      : makeSnippet(msg.snippet, undefined, snippetLength);
+
+  const flags: string[] = Array.isArray(msg.flags)
+    ? msg.flags
+    : [
+        ...(msg.unread ? [] : ['\\Seen']),
+        ...(msg.starred ? ['\\Flagged'] : []),
+      ];
+
+  const hasAttachments =
+    typeof msg.hasAttachments === 'boolean'
+      ? msg.hasAttachments
+      : Boolean(Array.isArray(msg.attachments) && msg.attachments.length > 0);
+
+  return {
+    id: msg.id,
+    folder: msg.folder || msg.labelsOrFolders?.[0] || defaultFolder,
+    from: msg.from,
+    to: Array.isArray(msg.to) ? msg.to : [],
+    cc: Array.isArray(msg.cc) ? msg.cc : [],
+    subject: msg.subject || '',
+    date: msg.date,
+    unread: Boolean(msg.unread),
+    starred: Boolean(msg.starred),
+    flags,
+    hasAttachments,
+    snippet,
+  };
+}
+
+function formatMailGetMessage(msg: any, maxBodyChars: number): Record<string, unknown> {
+  if (typeof msg.truncated === 'boolean') {
+    return msg;
+  }
+  const plainText = typeof msg.body === 'string' && msg.body.trim().length > 0 ? msg.body : '';
+  const htmlText = typeof msg.htmlBody === 'string' && msg.htmlBody.trim().length > 0 ? msg.htmlBody : '';
+  const fullBody = plainText || (htmlText ? htmlToPlainText(htmlText) : '');
+  const truncated = fullBody.length > maxBodyChars;
+  const body = truncated ? fullBody.slice(0, maxBodyChars) : fullBody;
+  const { htmlBody: _omittedHtml, ...rest } = msg;
+  return {
+    ...rest,
+    body,
+    truncated,
+  };
+}
+
+function formatCalendarListItem(ev: any, includeRaw: boolean): Record<string, unknown> {
+  if (includeRaw) return ev;
+  const start =
+    ev.start ??
+    (ev.allDay
+      ? new Date(ev.startAt).toISOString().slice(0, 10)
+      : new Date(ev.startAt).toISOString());
+  const end =
+    ev.end ??
+    (ev.allDay
+      ? new Date(ev.endAt).toISOString().slice(0, 10)
+      : new Date(ev.endAt).toISOString());
+
+  const out: Record<string, unknown> = {
+    id: ev.id,
+    calendarId: ev.calendarId,
+    uid: ev.uid,
+    summary: ev.summary,
+    location: ev.location,
+    start,
+    end,
+    startAt: ev.startAt,
+    endAt: ev.endAt,
+    tzid: ev.tzid,
+    allDay: Boolean(ev.allDay),
+    recurrenceId: ev.recurrenceId,
+    status: ev.status,
+    attendees: Array.isArray(ev.attendees) ? ev.attendees : [],
+  };
+  return out;
 }
 
 export class McpEccServer {
@@ -337,27 +427,46 @@ export class McpEccServer {
         },
         {
           name: 'mail.listMessages',
-          description: 'List messages in a folder',
-          inputSchema: { 
-            type: 'object', 
-            properties: { 
-              accountId: { type: 'string' }, 
-              folderId: { type: 'string' }, 
-              limit: { type: 'number' }, 
+          description:
+            'List messages in a folder. Defaults to returning headers only (id, folder, from, to, cc, subject, date, unread, flags, hasAttachments) ' +
+            'plus a plain-text snippet (default 500 chars, HTML stripped, whitespace collapsed) without full bodies. ' +
+            'Pass includeBody: true for full bodies. Supports ISO 8601 since/before date filtering and unreadOnly.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              accountId: { type: 'string' },
+              folderId: { type: 'string' },
+              limit: { type: 'number' },
               query: { type: 'string' },
-              cursor: { type: 'string' }
-            }, 
-            required: ['accountId', 'folderId'] 
+              cursor: { type: 'string' },
+              since: { type: 'string', description: 'ISO 8601 date (YYYY-MM-DD) or datetime lower bound (inclusive)' },
+              before: { type: 'string', description: 'ISO 8601 date (YYYY-MM-DD) or datetime upper bound (exclusive)' },
+              unreadOnly: { type: 'boolean', description: 'Return only unread messages (IMAP UNSEEN)' },
+              includeBody: { type: 'boolean', description: 'Default false (headers + snippet only). Pass true to include full body/htmlBody.' },
+              snippetLength: { type: 'number', description: 'Plain-text snippet length (default 500, max 2000)' },
+            },
+            required: ['accountId', 'folderId'],
           },
         },
         {
           name: 'mail.getMessage',
-          description: 'Get a specific message',
-          inputSchema: { type: 'object', properties: { accountId: { type: 'string' }, messageId: { type: 'string' } }, required: ['accountId', 'messageId'] },
+          description:
+            'Get a specific message with its body. Prefers text/plain and converts HTML-only messages to plain text. ' +
+            'Caps body at maxBodyChars (default 20000) and includes a truncated boolean flag.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              accountId: { type: 'string' },
+              messageId: { type: 'string' },
+              folderId: { type: 'string', description: 'Optional folder path when messageId is a bare UID outside INBOX' },
+              maxBodyChars: { type: 'number', description: 'Maximum body characters to return (default 20000)' },
+            },
+            required: ['accountId', 'messageId'],
+          },
         },
         {
           name: 'mail.sendMessage',
-          description: 'Send an email',
+          description: 'Send an email. On IMAP/SMTP accounts, appends a copy of the sent message to the Sent folder with the \\Seen flag.',
           inputSchema: { 
             type: 'object', 
             properties: { 
@@ -375,8 +484,26 @@ export class McpEccServer {
         },
         {
           name: 'mail.searchMessages',
-          description: 'Search messages',
-          inputSchema: { type: 'object', properties: { accountId: { type: 'string' }, query: { type: 'string' }, limit: { type: 'number' }, cursor: { type: 'string' } }, required: ['accountId', 'query'] },
+          description:
+            'Search messages in a folder (default INBOX; pass folderId to search any folder including Sent). ' +
+            'Defaults to returning headers only plus a plain-text snippet (default 500 chars, HTML stripped, whitespace collapsed) without full bodies. ' +
+            'Pass includeBody: true for full bodies. Supports ISO 8601 since/before date filtering and unreadOnly.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              accountId: { type: 'string' },
+              query: { type: 'string' },
+              folderId: { type: 'string', description: 'Folder to search (default INBOX; supports any folder including Sent)' },
+              limit: { type: 'number' },
+              cursor: { type: 'string' },
+              since: { type: 'string', description: 'ISO 8601 date (YYYY-MM-DD) or datetime lower bound (inclusive)' },
+              before: { type: 'string', description: 'ISO 8601 date (YYYY-MM-DD) or datetime upper bound (exclusive)' },
+              unreadOnly: { type: 'boolean', description: 'Return only unread messages (IMAP UNSEEN)' },
+              includeBody: { type: 'boolean', description: 'Default false (headers + snippet only). Pass true to include full body/htmlBody.' },
+              snippetLength: { type: 'number', description: 'Plain-text snippet length (default 500, max 2000)' },
+            },
+            required: ['accountId', 'query'],
+          },
         },
         {
           name: 'mail.moveMessage',
@@ -402,18 +529,22 @@ export class McpEccServer {
         },
         {
           name: 'calendar.listEvents',
-          description: 'List events in a calendar',
-          inputSchema: { 
-            type: 'object', 
-            properties: { 
-              accountId: { type: 'string' }, 
-              calendarId: { type: 'string' }, 
-              timeMin: { type: 'number' }, 
-              timeMax: { type: 'number' }, 
-              limit: { type: 'number' },
-              cursor: { type: 'string' }
-            }, 
-            required: ['accountId', 'calendarId'] 
+          description:
+            'List events in a calendar. Uses CalDAV calendar-query REPORT with time-range filtering and recurring-event expansion when timeMin/timeMax are given. ' +
+            'Defaults to parsed fields only (uid, summary, location, start, end with ISO 8601 offset, startAt, endAt, tzid, allDay, recurrenceId, status, attendees) ' +
+            'without raw ICS unless includeRaw: true. Default limit is 50.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              accountId: { type: 'string' },
+              calendarId: { type: 'string' },
+              timeMin: { type: 'number', description: 'Epoch milliseconds lower bound' },
+              timeMax: { type: 'number', description: 'Epoch milliseconds upper bound' },
+              limit: { type: 'number', description: 'Maximum events to return (default 50)' },
+              cursor: { type: 'string' },
+              includeRaw: { type: 'boolean', description: 'Default false. Pass true to include raw ICS/provider payload.' },
+            },
+            required: ['accountId', 'calendarId'],
           },
         },
         {
@@ -423,42 +554,52 @@ export class McpEccServer {
         },
         {
           name: 'calendar.createEvent',
-          description: 'Create a new event',
-          inputSchema: { 
-            type: 'object', 
-            properties: { 
-              accountId: { type: 'string' }, 
-              calendarId: { type: 'string' }, 
-              summary: { type: 'string' }, 
-              startAt: { type: 'number' }, 
-              endAt: { type: 'number' }, 
-              description: { type: 'string' }, 
-              location: { type: 'string' }, 
+          description:
+            'Create a new event. Writes TZID-qualified local DTSTART/DTEND (default timeZone: Australia/Sydney) rather than UTC Z. ' +
+            'Pass alarmMinutesBefore to add a VALARM reminder.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              accountId: { type: 'string' },
+              calendarId: { type: 'string' },
+              summary: { type: 'string' },
+              startAt: { type: 'number' },
+              endAt: { type: 'number' },
+              description: { type: 'string' },
+              location: { type: 'string' },
               attendees: { type: 'array', items: { type: 'object', properties: { address: { type: 'string' }, name: { type: 'string' } } } },
               allDay: { type: 'boolean' },
               recurrenceRule: { type: 'string' },
-            }, 
-            required: ['accountId', 'calendarId', 'summary', 'startAt', 'endAt'] 
+              timeZone: { type: 'string', description: 'IANA timezone name (default Australia/Sydney)' },
+              alarmMinutesBefore: { type: 'number', description: 'Optional reminder minutes before event start (writes VALARM)' },
+            },
+            required: ['accountId', 'calendarId', 'summary', 'startAt', 'endAt'],
           },
         },
         {
           name: 'calendar.updateEvent',
-          description: 'Update an event',
-          inputSchema: { 
-            type: 'object', 
-            properties: { 
-              accountId: { type: 'string' }, 
-              calendarId: { type: 'string' }, 
-              eventId: { type: 'string' }, 
-              summary: { type: 'string' }, 
-              startAt: { type: 'number' }, 
-              endAt: { type: 'number' }, 
-              description: { type: 'string' }, 
-              location: { type: 'string' }, 
+          description:
+            'Update an event. Supports updating timeZone (IANA name, default Australia/Sydney or existing TZID) ' +
+            'and alarmMinutesBefore (writes VALARM).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              accountId: { type: 'string' },
+              calendarId: { type: 'string' },
+              eventId: { type: 'string' },
+              summary: { type: 'string' },
+              startAt: { type: 'number' },
+              endAt: { type: 'number' },
+              description: { type: 'string' },
+              location: { type: 'string' },
               attendees: { type: 'array', items: { type: 'object', properties: { address: { type: 'string' }, name: { type: 'string' } } } },
               status: { type: 'string', enum: ['confirmed', 'tentative', 'cancelled'] },
-            }, 
-            required: ['accountId', 'calendarId', 'eventId'] 
+              allDay: { type: 'boolean' },
+              recurrenceRule: { type: 'string' },
+              timeZone: { type: 'string', description: 'IANA timezone name (default Australia/Sydney or existing event TZID)' },
+              alarmMinutesBefore: { type: 'number', description: 'Optional reminder minutes before event start (writes VALARM)' },
+            },
+            required: ['accountId', 'calendarId', 'eventId'],
           },
         },
         {
@@ -646,17 +787,33 @@ export class McpEccServer {
           };
         }
         else if (name === 'mail.listMessages') {
-          const args_ = args as { accountId: string; folderId: string; limit?: number; cursor?: string; query?: string };
+          const args_ = args as {
+            accountId: string;
+            folderId: string;
+            limit?: number;
+            cursor?: string;
+            query?: string;
+            since?: string;
+            before?: string;
+            unreadOnly?: boolean;
+            includeBody?: boolean;
+            snippetLength?: number;
+          };
           const providers = await this.getOrCreateProviders(args_.accountId);
           if (!providers.mail) throw new Error('Mail not supported for this account');
-          const page = await providers.mail.listMessages(args_.folderId, { limit: args_.limit, cursor: args_.cursor, query: args_.query });
-          result = { ...page, nextCursor: page.nextCursor };
+          const includeBody = args_.includeBody === true;
+          const snippetLength = clampSnippetLength(args_.snippetLength);
+          const page = await providers.mail.listMessages(args_.folderId, { limit: args_.limit, cursor: args_.cursor, query: args_.query, since: args_.since, before: args_.before, unreadOnly: args_.unreadOnly, includeBody, snippetLength });
+          const items = (page.items || []).map((m: any) => formatMailListItem(m, args_.folderId, includeBody, snippetLength));
+          result = { ...page, items, nextCursor: page.nextCursor };
         }
         else if (name === 'mail.getMessage') {
-          const args_ = args as { accountId: string; messageId: string };
+          const args_ = args as { accountId: string; messageId: string; folderId?: string; maxBodyChars?: number };
           const providers = await this.getOrCreateProviders(args_.accountId);
           if (!providers.mail) throw new Error('Mail not supported for this account');
-          result = { message: await providers.mail.getMessage(args_.messageId) };
+          const maxBodyChars = clampMaxBodyChars(args_.maxBodyChars);
+          const message = await providers.mail.getMessage(args_.messageId, { folderId: args_.folderId, maxBodyChars });
+          result = { message: formatMailGetMessage(message, maxBodyChars) };
         }
         else if (name === 'mail.sendMessage') {
           const args_ = args as { accountId: string; to: any[]; cc?: any[]; bcc?: any[]; subject: string; body: string; htmlBody?: string; inReplyTo?: string; };
@@ -665,11 +822,25 @@ export class McpEccServer {
           result = { message: await providers.mail.sendMessage(args_) };
         }
         else if (name === 'mail.searchMessages') {
-          const args_ = args as { accountId: string; query: string; limit?: number; cursor?: string };
+          const args_ = args as {
+            accountId: string;
+            query: string;
+            folderId?: string;
+            limit?: number;
+            cursor?: string;
+            since?: string;
+            before?: string;
+            unreadOnly?: boolean;
+            includeBody?: boolean;
+            snippetLength?: number;
+          };
           const providers = await this.getOrCreateProviders(args_.accountId);
           if (!providers.mail) throw new Error('Mail not supported for this account');
-          const page = await providers.mail.searchMessages(args_.query, { limit: args_.limit, cursor: args_.cursor });
-          result = { ...page, nextCursor: page.nextCursor };
+          const includeBody = args_.includeBody === true;
+          const snippetLength = clampSnippetLength(args_.snippetLength);
+          const page = await providers.mail.searchMessages(args_.query, { limit: args_.limit, cursor: args_.cursor, folderId: args_.folderId, since: args_.since, before: args_.before, unreadOnly: args_.unreadOnly, includeBody, snippetLength });
+          const items = (page.items || []).map((m: any) => formatMailListItem(m, args_.folderId || 'INBOX', includeBody, snippetLength));
+          result = { ...page, items, nextCursor: page.nextCursor };
         }
         else if (name === 'mail.moveMessage') {
           const args_ = args as { accountId: string; messageId: string; folderId: string };
@@ -701,11 +872,14 @@ export class McpEccServer {
           result = { calendars: await providers.calendar.listCalendars() };
         }
         else if (name === 'calendar.listEvents') {
-          const args_ = args as { accountId: string; calendarId: string; timeMin?: number; timeMax?: number; limit?: number; cursor?: string };
+          const rawArgs = args as { accountId: string; calendarId: string; timeMin?: number; timeMax?: number; limit?: number; cursor?: string; includeRaw?: boolean };
+          const args_ = { ...rawArgs, limit: rawArgs.limit ?? 50 };
           const providers = await this.getOrCreateProviders(args_.accountId);
           if (!providers.calendar) throw new Error('Calendar not supported for this account');
-          const page = await providers.calendar.listEvents(args_.calendarId, { timeMin: args_.timeMin, timeMax: args_.timeMax, limit: args_.limit, cursor: args_.cursor });
-          result = { ...page, nextCursor: page.nextCursor };
+          const includeRaw = args_.includeRaw === true;
+          const page = await providers.calendar.listEvents(args_.calendarId, { timeMin: args_.timeMin, timeMax: args_.timeMax, limit: args_.limit, cursor: args_.cursor, includeRaw });
+          const items = (page.items || []).map((ev: any) => formatCalendarListItem(ev, includeRaw));
+          result = { ...page, items, nextCursor: page.nextCursor };
         }
         else if (name === 'calendar.getEvent') {
           const args_ = args as { accountId: string; calendarId: string; eventId: string };
@@ -714,13 +888,13 @@ export class McpEccServer {
           result = { event: await providers.calendar.getEvent(args_.calendarId, args_.eventId) };
         }
         else if (name === 'calendar.createEvent') {
-          const args_ = args as { accountId: string; calendarId: string; summary: string; startAt: number; endAt: number; description?: string; location?: string; attendees?: any[]; allDay?: boolean; recurrenceRule?: string; };
+          const args_ = args as { accountId: string; calendarId: string; summary: string; startAt: number; endAt: number; description?: string; location?: string; attendees?: any[]; allDay?: boolean; recurrenceRule?: string; timeZone?: string; alarmMinutesBefore?: number; };
           const providers = await this.getOrCreateProviders(args_.accountId);
           if (!providers.calendar) throw new Error('Calendar not supported for this account');
           result = { event: await providers.calendar.createEvent(args_.calendarId, args_) };
         }
         else if (name === 'calendar.updateEvent') {
-          const args_ = args as { accountId: string; calendarId: string; eventId: string; summary?: string; startAt?: number; endAt?: number; description?: string; location?: string; attendees?: any[]; status?: string; };
+          const args_ = args as { accountId: string; calendarId: string; eventId: string; summary?: string; startAt?: number; endAt?: number; description?: string; location?: string; attendees?: any[]; status?: string; allDay?: boolean; recurrenceRule?: string; timeZone?: string; alarmMinutesBefore?: number; };
           const providers = await this.getOrCreateProviders(args_.accountId);
           if (!providers.calendar) throw new Error('Calendar not supported for this account');
           result = { event: await providers.calendar.updateEvent(args_.calendarId, args_.eventId, args_) };

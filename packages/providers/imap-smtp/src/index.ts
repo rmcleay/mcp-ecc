@@ -1,8 +1,9 @@
 import { ImapFlow } from 'imapflow';
-import type { ListResponse, StatusObject } from 'imapflow';
+import type { FetchMessageObject, ListResponse, MessageStructureObject, SearchObject, StatusObject } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import type { TransportOptions } from 'nodemailer';
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { UNKNOWN_COUNT } from '@mcp-ecc/core';
 import type {
   AccountCredentials,
@@ -15,24 +16,78 @@ import type {
   Calendar,
   Contact,
   EmailAddress,
-  EmailAttachment,
   ListMessagesOptions,
   ListFoldersOptions,
+  GetMessageOptions,
   SearchOptions,
   SendMessageInput,
-  ListEventsOptions,
-  CreateEventInput,
-  UpdateEventInput,
-  ListContactsOptions,
-  CreateContactInput,
-  UpdateContactInput,
 } from '@mcp-ecc/core';
+import {
+  clampMaxBodyChars,
+  clampSnippetLength,
+  extractEnvelopeAddresses,
+  extractMailparserAddresses,
+  findSnippetPart,
+  formatMessageId,
+  hasAttachmentsInStructure,
+  htmlToPlainText,
+  makeSnippet,
+  parseIsoDateFilter,
+  parseMessageRef,
+} from './helpers.js';
+
+export {
+  DEFAULT_MAX_BODY_CHARS,
+  DEFAULT_SNIPPET_LENGTH,
+  MAX_SNIPPET_LENGTH,
+  clampMaxBodyChars,
+  clampSnippetLength,
+  decodeHtmlEntities,
+  extractEnvelopeAddresses,
+  extractMailparserAddresses,
+  findSnippetPart,
+  formatMessageId,
+  hasAttachmentsInStructure,
+  htmlToPlainText,
+  makeSnippet,
+  parseIsoDateFilter,
+  parseMessageRef,
+} from './helpers.js';
 
 /** Result of measuring one folder's unread count. `unread` is absent when the measurement failed. */
 interface FolderUnreadMeasurement {
   unread?: number;
   total?: number;
   error?: string;
+}
+
+/** Read up to `maxBytes` from a Node Readable stream into a UTF-8 string. */
+async function readStreamCapped(stream: NodeJS.ReadableStream, maxBytes: number): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const remaining = maxBytes - total;
+    if (remaining <= 0) break;
+    if (buf.length > remaining) {
+      chunks.push(buf.subarray(0, remaining));
+      total += remaining;
+      break;
+    }
+    chunks.push(buf);
+    total += buf.length;
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+function toTimestampMs(value: Date | string | number | undefined): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value.getTime();
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
 }
 
 export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, IContactsProvider {
@@ -61,6 +116,10 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
   private static readonly COUNT_CONCURRENCY = 5;
   /** Wall-clock budget for the whole per-folder count pass. */
   private static readonly COUNT_BUDGET_MS = 20_000;
+  /** Max bytes downloaded per text/html part when extracting a list snippet. */
+  private static readonly HTML_SNIPPET_MAX_BYTES = 131_072;
+  /** Batch size when fetching INTERNALDATE for time-range filtering. */
+  private static readonly DATE_FILTER_BATCH_SIZE = 500;
 
   constructor(private accountId: string, private credentials: AccountCredentials) {
     const config = credentials.config || {};
@@ -124,8 +183,6 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
 
   /**
    * Returns the shared connection, connecting only when there is none (or the last one died).
-   * Previously every call built a fresh ImapFlow and logged out at the end, so listing folders
-   * twice paid the full TCP + TLS + LOGIN handshake twice.
    */
   private async getClient(): Promise<ImapFlow> {
     if (this.imapClient && this.imapClient.usable && this.imapClient.authenticated) {
@@ -136,9 +193,6 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
 
     this.pendingConnect = (async () => {
       const client = new ImapFlow(this.imapConfig);
-      // ImapFlow re-emits transport failures as 'error'; with no listener Node would treat that
-      // as an uncaught exception and take the server down. Dropping the cached client makes the
-      // next call reconnect instead of reusing a dead socket.
       client.on('error', (err: Error) => {
         if (this.imapClient === client) this.imapClient = null;
         console.warn(`IMAP connection error for ${this.accountId}: ${err?.message || String(err)}`);
@@ -167,26 +221,92 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
       this.touchIdleTimer();
       return result;
     } catch (err) {
-      // A dropped socket must not leave a dead client cached for the next call.
       if (!client.usable) await this.close();
       throw err;
     }
   }
 
   /**
-   * Runs `fn` with `path` selected. getMailboxLock both selects the mailbox and serialises
-   * concurrent operations on the shared connection (ImapFlow queues commands, but two
-   * overlapping SELECTs would otherwise fight over the connection state).
+   * Runs `fn` with `path` selected. Resolves logical folder aliases (e.g. `Sent` -> `INBOX.Sent`
+   * or `[Gmail]/Sent Mail`) via cached LIST metadata when needed.
    */
-  private async withMailbox<T>(path: string, fn: (client: ImapFlow) => Promise<T>): Promise<T> {
+  private async withMailbox<T>(
+    folderId: string,
+    fn: (client: ImapFlow, resolvedPath: string) => Promise<T>
+  ): Promise<T> {
     return this.withClient(async client => {
-      const lock = await client.getMailboxLock(path);
+      const resolvedPath = await this.resolveFolderPath(client, folderId);
+      const lock = await client.getMailboxLock(resolvedPath);
       try {
-        return await fn(client);
+        return await fn(client, resolvedPath);
       } finally {
         lock.release();
       }
     });
+  }
+
+  /**
+   * Resolve a caller-provided folder id/name to the server's actual mailbox path.
+   * Exact path match wins; otherwise falls back to case-insensitive path/name match
+   * or RFC 6154 special-use match (e.g. "Sent" -> "\Sent").
+   */
+  private async resolveFolderPath(client: ImapFlow, folderId: string): Promise<string> {
+    const trimmed = (folderId || 'INBOX').trim();
+    if (!trimmed || trimmed.toUpperCase() === 'INBOX') return 'INBOX';
+
+    let boxes: ListResponse[] = [];
+    try {
+      boxes = await this.listBoxes(client, false);
+    } catch {
+      return trimmed;
+    }
+    if (!boxes.length) return trimmed;
+
+    // 1. Exact path match
+    const exact = boxes.find(b => b.path === trimmed);
+    if (exact) return exact.path;
+
+    // 2. Case-insensitive path or display name match
+    const lower = trimmed.toLowerCase();
+    const byName = boxes.find(
+      b => b.path.toLowerCase() === lower || (b.name || '').toLowerCase() === lower
+    );
+    if (byName) return byName.path;
+
+    // 3. Special-use match for well-known folder aliases
+    const aliasSpecialUse: Record<string, string> = {
+      sent: '\\sent',
+      drafts: '\\drafts',
+      trash: '\\trash',
+      spam: '\\junk',
+      junk: '\\junk',
+      archive: '\\archive',
+    };
+    const wantedSpecial = aliasSpecialUse[lower];
+    if (wantedSpecial) {
+      const bySpecial = boxes.find(b => b.specialUse?.toLowerCase() === wantedSpecial);
+      if (bySpecial) return bySpecial.path;
+      const byType = boxes.find(b => this.mapFolderType(b.name || b.path, b.specialUse) === (lower === 'junk' ? 'spam' : lower));
+      if (byType) return byType.path;
+    }
+
+    return trimmed;
+  }
+
+  /** Locate the Sent mailbox path for IMAP APPEND. */
+  private async findSentFolder(client: ImapFlow): Promise<string> {
+    try {
+      const boxes = await this.listBoxes(client, false);
+      const special = boxes.find(b => b.specialUse?.toLowerCase() === '\\sent');
+      if (special) return special.path;
+      const byType = boxes.find(
+        b => !this.isContainer(b) && this.mapFolderType(b.name || b.path, b.specialUse) === 'sent'
+      );
+      if (byType) return byType.path;
+    } catch {
+      // Fall back to standard folder name if LIST is unavailable.
+    }
+    return 'Sent';
   }
 
   /** Closes the shared connection. Safe to call at any time; the next call reconnects. */
@@ -215,31 +335,12 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
     const timer = setTimeout(() => {
       void this.close();
     }, ImapSmtpProvider.IDLE_CLOSE_MS);
-    // Never hold the process open just for this timer.
     if (typeof timer.unref === 'function') timer.unref();
     this.idleTimer = timer;
   }
 
   // --- IMailProvider ---
 
-  /**
-   * Per-folder unread counts in a single LIST round-trip where the server allows it.
-   *
-   * The previous implementation opened every mailbox and searched it (`mailboxOpen` +
-   * `SEARCH UNSEEN`), which is ~2N+4 sequential round-trips for N folders (~104 for a 50-folder
-   * account) and gave no total counts.
-   *
-   * Now: `client.list({ statusQuery: { unseen: true, messages: true } })` returns MESSAGES and
-   * UNSEEN for every folder inside the LIST response itself on servers that advertise LIST-STATUS
-   * (RFC 5819, folded into IMAP4rev2). Only when the server does not answer inline are the
-   * missing counts resolved with `client.status(path, { unseen: true, messages: true })` - one
-   * round-trip per folder, without SELECT - through a bounded worker pool (ImapFlow may serialise
-   * the underlying wire traffic itself; the pool bounds how many lookups are in flight and how
-   * long the pass may take).
-   *
-   * `MailboxObject.unseen` is deliberately not used anywhere here: ImapFlow documents it as the
-   * sequence number of the first unseen message, not a count.
-   */
   async listFolders(options: ListFoldersOptions = {}): Promise<MailFolder[]> {
     const withCounts = options.withUnreadCounts !== false;
 
@@ -266,9 +367,6 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
       }
     }
 
-    // statusQuery is passed only when the server advertises LIST-STATUS: ImapFlow would otherwise
-    // fall back to one sequential STATUS command per mailbox, which is exactly the N-round-trip
-    // behaviour this method exists to avoid.
     const useInlineStatus = withCounts && this.supportsListStatus(client);
     const boxes = await client.list(
       useInlineStatus ? { statusQuery: { unseen: true, messages: true } } : undefined
@@ -278,12 +376,9 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
     return boxes;
   }
 
-  /**
-   * Mirrors ImapFlow's own hasCapability(): 'LIST-STATUS' is advertised by IMAP4rev1 servers and
-   * folded into the IMAP4rev2 base specification (RFC 9051 Appendix E).
-   */
   private supportsListStatus(client: ImapFlow): boolean {
     const capabilities = client.capabilities;
+    if (!capabilities) return false;
     if (capabilities.has('LIST-STATUS')) return true;
     const rev2Active =
       client.enabled?.has('IMAP4REV2') === true ||
@@ -291,7 +386,6 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
     return Boolean(rev2Active);
   }
 
-  /** Fills in counts for every folder the LIST response did not already cover. */
   private async collectStatuses(
     client: ImapFlow,
     boxes: ListResponse[]
@@ -301,8 +395,6 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
 
     for (const box of boxes) {
       if (this.isContainer(box)) {
-        // \Noselect / \NonExistent mailboxes cannot hold messages, so 0 here is the exact
-        // answer, not a fallback for a failed lookup.
         results.set(box.path, { unread: 0, total: 0 });
         continue;
       }
@@ -336,8 +428,6 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
           try {
             const status = await client.status(box.path, { unseen: true, messages: true });
             if (!status) {
-              // imapflow 2 returns false when STATUS fails or the server declines.
-              // Treat that as unknown rather than reporting an empty folder.
               results.set(box.path, { error: 'STATUS returned no data for this folder' });
               continue;
             }
@@ -384,11 +474,7 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
       updatedAt: 0,
     };
 
-    if (!withCounts) {
-      // Counts were not requested. UNKNOWN_COUNT (and no error) says exactly that - the old
-      // implementation's 0 was indistinguishable from a genuinely empty folder.
-      return folder;
-    }
+    if (!withCounts) return folder;
 
     if (status?.unread !== undefined) {
       folder.unreadCount = status.unread;
@@ -396,83 +482,367 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
       return folder;
     }
 
-    // Not measurable: keep the sentinel and say why, instead of the previous silent 0.
     folder.unreadCountError = status?.error || 'server did not report an UNSEEN count for this folder';
     return folder;
   }
 
-  async listMessages(folderId: string, options: ListMessagesOptions = {}): Promise<{ items: EmailMessage[]; nextCursor?: string; total?: number }> {
-    return this.withMailbox(folderId, async client => {
-      const search: any = { all: true };
+  async listMessages(
+    folderId: string,
+    options: ListMessagesOptions = {}
+  ): Promise<{ items: EmailMessage[]; nextCursor?: string; total?: number }> {
+    const sinceFilter = options.since ? parseIsoDateFilter(options.since, 'since') : null;
+    const beforeFilter = options.before ? parseIsoDateFilter(options.before, 'before') : null;
+    const includeBody = options.includeBody === true;
+    const snippetLength = clampSnippetLength(options.snippetLength);
+
+    return this.withMailbox(folderId, async (client, resolvedFolder) => {
+      const search: SearchObject = {};
       if (options.query) {
         const q = options.query.trim();
         if (q.toLowerCase() === 'is:unread') {
           search.seen = false;
-        } else {
+        } else if (q.length > 0) {
           search.text = q;
         }
       }
-      if (options.unreadOnly && !search.seen) {
+      if (options.unreadOnly) {
         search.seen = false;
       }
+      if (sinceFilter) {
+        search.since = sinceFilter.imapDate;
+      }
+      if (beforeFilter) {
+        search.before = beforeFilter.imapDate;
+      }
+      if (Object.keys(search).length === 0) {
+        search.all = true;
+      }
 
-      const messages = await client.search(search, { uid: true });
-      const list = messages || [];
+      const rawSearch = await client.search(search, { uid: true });
+      let uids: number[] = Array.isArray(rawSearch) ? rawSearch : [];
+
+      // When a time component was specified on `since` or `before`, refine the IMAP
+      // date-level SEARCH results by exact INTERNALDATE before paginating.
+      const needSinceTime = Boolean(sinceFilter && !sinceFilter.dateOnly);
+      const needBeforeTime = Boolean(beforeFilter && !beforeFilter.dateOnly);
+      if (uids.length > 0 && (needSinceTime || needBeforeTime)) {
+        uids = await this.filterUidsByInternalDate(
+          client,
+          uids,
+          needSinceTime ? sinceFilter!.ms : undefined,
+          needBeforeTime ? beforeFilter!.ms : undefined
+        );
+      }
+
       const offset = options.cursor ? Number(options.cursor) : 0;
       const pageSize = options.limit || 50;
-      const sliced = list.slice(Math.max(0, list.length - offset - pageSize), list.length - offset).reverse();
+      const startIdx = Math.max(0, uids.length - offset - pageSize);
+      const endIdx = Math.max(0, uids.length - offset);
+      const sliced = uids.slice(startIdx, endIdx).reverse();
 
       const emailMessages: EmailMessage[] = [];
-      for (const range of sliced) {
-        try {
-          const fetched = await client.fetchOne(range, { source: true, flags: true }, { uid: true });
-          if (!fetched || !fetched.source) continue;
-          const parsed = await simpleParser(fetched.source);
-          emailMessages.push(this.mapParsedMessage(parsed, String(fetched.uid), folderId, fetched.flags));
-        } catch (err) {
-          console.error(`Failed to parse message ${range}:`, err);
+      if (sliced.length > 0) {
+        if (includeBody) {
+          for (const uid of sliced) {
+            try {
+              const fetched = await client.fetchOne(
+                String(uid),
+                { source: true, flags: true, internalDate: true },
+                { uid: true }
+              );
+              if (!fetched || !fetched.source) continue;
+              const parsed = await simpleParser(fetched.source, { skipHtmlToText: true });
+              emailMessages.push(
+                this.mapParsedMessage(
+                  parsed,
+                  formatMessageId(resolvedFolder, fetched.uid),
+                  resolvedFolder,
+                  fetched.flags,
+                  { includeBody: true, snippetLength, internalDate: fetched.internalDate }
+                )
+              );
+            } catch (err) {
+              console.error(`Failed to parse message ${uid}:`, err);
+            }
+          }
+        } else {
+          const fetchedByUid = await this.fetchMetadataBatch(client, sliced);
+          for (const uid of sliced) {
+            const fetched = fetchedByUid.get(uid);
+            if (!fetched) continue;
+            try {
+              if (fetched.envelope) {
+                const snippet = await this.fetchSnippetForMessage(
+                  client,
+                  fetched.uid,
+                  fetched.bodyStructure,
+                  snippetLength
+                );
+                emailMessages.push(
+                  this.mapEnvelopeMessage(fetched, resolvedFolder, snippet)
+                );
+              } else if (fetched.source) {
+                const parsed = await simpleParser(fetched.source, { skipHtmlToText: true });
+                emailMessages.push(
+                  this.mapParsedMessage(
+                    parsed,
+                    formatMessageId(resolvedFolder, fetched.uid),
+                    resolvedFolder,
+                    fetched.flags,
+                    { includeBody: false, snippetLength, internalDate: fetched.internalDate }
+                  )
+                );
+              }
+            } catch (err) {
+              console.error(`Failed to build header summary for message ${uid}:`, err);
+            }
+          }
         }
       }
 
-      return { items: emailMessages, nextCursor: offset + sliced.length < list.length ? String(offset + sliced.length) : undefined, total: list.length };
+      return {
+        items: emailMessages,
+        nextCursor: offset + sliced.length < uids.length ? String(offset + sliced.length) : undefined,
+        total: uids.length,
+      };
     });
   }
 
-  async getMessage(messageId: string): Promise<EmailMessage> {
-    return this.withMailbox('INBOX', async client => {
-      const uid = messageId.includes(':') ? messageId.split(':').pop()! : messageId;
-      const fetched = await client.fetchOne(uid, { source: true, flags: true }, { uid: true });
+  /** Filter UIDs by exact INTERNALDATE bounds in batches so pagination counts stay exact. */
+  private async filterUidsByInternalDate(
+    client: ImapFlow,
+    uids: number[],
+    sinceMs?: number,
+    beforeMs?: number
+  ): Promise<number[]> {
+    const keep = new Set<number>();
+    for (let i = 0; i < uids.length; i += ImapSmtpProvider.DATE_FILTER_BATCH_SIZE) {
+      const chunk = uids.slice(i, i + ImapSmtpProvider.DATE_FILTER_BATCH_SIZE);
+      const items = await this.fetchBatch(client, chunk, { uid: true, internalDate: true });
+      for (const msg of items) {
+        if (!msg.internalDate) {
+          keep.add(msg.uid);
+          continue;
+        }
+        const ts = toTimestampMs(msg.internalDate);
+        if (sinceMs !== undefined && ts < sinceMs) continue;
+        if (beforeMs !== undefined && ts >= beforeMs) continue;
+        keep.add(msg.uid);
+      }
+    }
+    return uids.filter(uid => keep.has(uid));
+  }
+
+  private async fetchBatch(
+    client: ImapFlow,
+    uids: number[],
+    query: Parameters<ImapFlow['fetchAll']>[1]
+  ): Promise<FetchMessageObject[]> {
+    if (!uids.length) return [];
+    if (typeof client.fetchAll === 'function') {
+      return client.fetchAll(uids.join(','), query, { uid: true });
+    }
+    const results: FetchMessageObject[] = [];
+    for (const uid of uids) {
+      const fetched = await client.fetchOne(String(uid), query, { uid: true });
+      if (fetched) results.push(fetched);
+    }
+    return results;
+  }
+
+  private async fetchMetadataBatch(
+    client: ImapFlow,
+    uids: number[]
+  ): Promise<Map<number, FetchMessageObject>> {
+    const fetched = await this.fetchBatch(client, uids, {
+      uid: true,
+      flags: true,
+      envelope: true,
+      internalDate: true,
+      bodyStructure: true,
+    });
+    const byUid = new Map<number, FetchMessageObject>();
+    for (const msg of fetched) {
+      byUid.set(msg.uid, msg);
+    }
+    return byUid;
+  }
+
+  /**
+   * Fetch only the preferred text body part (capped in bytes) to construct a plain-text
+   * snippet without downloading full RFC 822 sources or attachments.
+   */
+  private async fetchSnippetForMessage(
+    client: ImapFlow,
+    uid: number,
+    bodyStructure: MessageStructureObject | undefined,
+    snippetLength: number
+  ): Promise<string> {
+    if (snippetLength <= 0) return '';
+
+    const partInfo = findSnippetPart(bodyStructure);
+    if (!partInfo) return '';
+
+    const maxBytes = partInfo.isHtml
+      ? ImapSmtpProvider.HTML_SNIPPET_MAX_BYTES
+      : Math.max(8192, snippetLength * 8);
+
+    try {
+      if (typeof client.download === 'function') {
+        const dl = await client.download(String(uid), partInfo.part, {
+          uid: true,
+          maxBytes,
+        });
+        if (dl && dl.content) {
+          const raw = await readStreamCapped(dl.content, maxBytes);
+          return partInfo.isHtml
+            ? makeSnippet(undefined, raw, snippetLength)
+            : makeSnippet(raw, undefined, snippetLength);
+        }
+      }
+    } catch {
+      // Fall through to bodyParts fallback if download() is unsupported or fails.
+    }
+
+    try {
+      const partial = await client.fetchOne(
+        String(uid),
+        { bodyParts: [{ key: partInfo.part, start: 0, maxLength: maxBytes }] },
+        { uid: true }
+      );
+      const buf = partial && partial.bodyParts?.get(partInfo.part);
+      if (buf) {
+        const raw = buf.toString('utf8');
+        return partInfo.isHtml
+          ? makeSnippet(undefined, raw, snippetLength)
+          : makeSnippet(raw, undefined, snippetLength);
+      }
+    } catch {
+      // Leave snippet empty if body part cannot be fetched.
+    }
+
+    return '';
+  }
+
+  async getMessage(messageId: string, options: GetMessageOptions = {}): Promise<EmailMessage> {
+    const { folder, uid } = parseMessageRef(messageId, options.folderId);
+    const maxBodyChars = clampMaxBodyChars(options.maxBodyChars);
+
+    return this.withMailbox(folder, async (client, resolvedFolder) => {
+      const fetched = await client.fetchOne(
+        uid,
+        { source: true, flags: true, internalDate: true },
+        { uid: true }
+      );
       if (!fetched || !fetched.source) {
         throw new Error(`Message ${messageId} not found`);
       }
-      const parsed = await simpleParser(fetched.source);
-      return this.mapParsedMessage(parsed, String(fetched.uid), 'INBOX', fetched.flags);
+      const parsed = await simpleParser(fetched.source, { skipHtmlToText: true });
+      const flagList = Array.isArray(fetched.flags) ? fetched.flags : Array.from(fetched.flags || []);
+
+      const plainText = typeof parsed.text === 'string' && parsed.text.trim().length > 0
+        ? parsed.text
+        : '';
+      const htmlText = typeof parsed.html === 'string' && parsed.html.trim().length > 0
+        ? parsed.html
+        : '';
+      const fullBody = plainText || (htmlText ? htmlToPlainText(htmlText) : '');
+      const truncated = fullBody.length > maxBodyChars;
+      const body = truncated ? fullBody.slice(0, maxBodyChars) : fullBody;
+
+      const fromList = extractMailparserAddresses(parsed.from);
+      const toList = extractMailparserAddresses(parsed.to);
+      const ccList = extractMailparserAddresses(parsed.cc);
+      const attachments = parsed.attachments?.map((a: any) => ({
+        filename: a.filename || 'attachment',
+        mimeType: a.contentType,
+        size: a.size,
+        contentId: a.contentId,
+      }));
+
+      const msg: EmailMessage = {
+        id: formatMessageId(resolvedFolder, fetched.uid),
+        folder: resolvedFolder,
+        threadId: Array.isArray(parsed.references)
+          ? parsed.references[0]
+          : typeof parsed.references === 'string'
+            ? parsed.references
+            : undefined,
+        from: fromList[0] || { address: '' },
+        to: toList,
+        cc: ccList,
+        subject: parsed.subject || '',
+        snippet: makeSnippet(plainText || undefined, htmlText || undefined),
+        body,
+        truncated,
+        date: parsed.date ? toTimestampMs(parsed.date) : toTimestampMs(fetched.internalDate),
+        unread: !flagList.includes('\\Seen'),
+        starred: flagList.includes('\\Flagged'),
+        flags: flagList,
+        hasAttachments: Boolean(attachments && attachments.length > 0),
+        labelsOrFolders: [resolvedFolder],
+        attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      };
+
+      if (options.includeHtml && htmlText) {
+        msg.htmlBody = htmlText;
+      }
+
+      return msg;
     });
   }
 
   async sendMessage(message: SendMessageInput): Promise<EmailMessage> {
-    // Resolved before any transport work so a misconfigured account fails loudly
-    // instead of sending with an internal id as the sender.
     const from = this.senderFrom();
     const transporter = nodemailer.createTransport(this.smtpConfig);
+    const sentAt = new Date();
 
     const mailOptions = {
       from,
-      to: message.to.map(a => a.address).join(', '),
-      cc: message.cc?.map(a => a.address).join(', '),
-      bcc: message.bcc?.map(a => a.address).join(', '),
+      to: message.to.map(a => (a.name ? `"${a.name.replace(/"/g, '\\"')}" <${a.address}>` : a.address)).join(', '),
+      cc: message.cc?.length
+        ? message.cc.map(a => (a.name ? `"${a.name.replace(/"/g, '\\"')}" <${a.address}>` : a.address)).join(', ')
+        : undefined,
+      bcc: message.bcc?.length
+        ? message.bcc.map(a => (a.name ? `"${a.name.replace(/"/g, '\\"')}" <${a.address}>` : a.address)).join(', ')
+        : undefined,
       subject: message.subject,
       text: message.body,
       html: message.htmlBody,
       inReplyTo: message.inReplyTo,
       references: message.references?.join(' '),
+      date: sentAt,
     };
 
     const info = await transporter.sendMail(mailOptions);
     transporter.close();
 
+    const messageId = info?.messageId || 'sent';
+    let sentFolder = 'Sent';
+
+    try {
+      const rawMessage = await this.buildRawRfc822({
+        ...mailOptions,
+        messageId: info?.messageId,
+      });
+      sentFolder = await this.withClient(async client => {
+        const target = await this.findSentFolder(client);
+        await client.append(target, rawMessage, ['\\Seen'], sentAt);
+        return target;
+      });
+    } catch (err) {
+      // SMTP delivery already succeeded; do not fail the send call (which could trigger
+      // duplicate sends), but log the failure clearly.
+      console.warn(
+        `SMTP send succeeded for ${this.accountId} (${messageId}), but IMAP APPEND to Sent failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+
     return {
-      id: info?.messageId || 'sent',
+      id: messageId,
+      folder: sentFolder,
       from,
       to: message.to,
       cc: message.cc,
@@ -480,25 +850,48 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
       subject: message.subject,
       body: message.body,
       htmlBody: message.htmlBody,
-      date: Date.now(),
+      date: sentAt.getTime(),
       unread: false,
       starred: false,
-      labelsOrFolders: ['SENT'],
+      flags: ['\\Seen'],
+      labelsOrFolders: [sentFolder],
     };
   }
 
-  async searchMessages(query: string, options: SearchOptions = {}): Promise<{ items: EmailMessage[]; nextCursor?: string; total?: number }> {
-    return this.listMessages('INBOX', { ...options, query });
+  /** Compile a nodemailer message options object into an RFC 822 Buffer for IMAP APPEND. */
+  private async buildRawRfc822(mailOptions: Record<string, unknown>): Promise<Buffer> {
+    const composer = new MailComposer(mailOptions);
+    return composer.compile().build();
+  }
+
+  async searchMessages(
+    query: string,
+    options: SearchOptions = {}
+  ): Promise<{ items: EmailMessage[]; nextCursor?: string; total?: number }> {
+    const targetFolder = options.folderId || 'INBOX';
+    return this.listMessages(targetFolder, {
+      limit: options.limit,
+      cursor: options.cursor,
+      query,
+      unreadOnly: options.unreadOnly,
+      since: options.since,
+      before: options.before,
+      includeBody: options.includeBody,
+      snippetLength: options.snippetLength,
+    });
   }
 
   async moveMessage(messageId: string, folderId: string): Promise<void> {
-    return this.withMailbox('INBOX', async client => {
-      await client.messageMove(messageId, folderId, { uid: true });
+    const { folder, uid } = parseMessageRef(messageId);
+    return this.withMailbox(folder, async client => {
+      const dest = await this.resolveFolderPath(client, folderId);
+      await client.messageMove(uid, dest, { uid: true });
     });
   }
 
   async setFlags(messageId: string, addFlags: string[], removeFlags: string[]): Promise<void> {
-    return this.withMailbox('INBOX', async client => {
+    const { folder, uid } = parseMessageRef(messageId);
+    return this.withMailbox(folder, async client => {
       const toAdd: string[] = [];
       const toRemove: string[] = [];
 
@@ -510,17 +903,19 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
       if (removeFlags.includes('\\Flagged')) toRemove.push('\\Flagged');
       if (removeFlags.includes('\\Deleted')) toRemove.push('\\Deleted');
 
-      if (toAdd.length) await client.messageFlagsAdd(messageId, toAdd, { uid: true });
-      if (toRemove.length) await client.messageFlagsRemove(messageId, toRemove, { uid: true });
+      if (toAdd.length) await client.messageFlagsAdd(uid, toAdd, { uid: true });
+      if (toRemove.length) await client.messageFlagsRemove(uid, toRemove, { uid: true });
     });
   }
 
   async deleteMessage(messageId: string, permanent = false): Promise<void> {
-    return this.withMailbox('INBOX', async client => {
+    const { folder, uid } = parseMessageRef(messageId);
+    return this.withMailbox(folder, async client => {
       if (permanent) {
-        await client.messageDelete(messageId, { uid: true });
+        await client.messageDelete(uid, { uid: true });
       } else {
-        await client.messageMove(messageId, 'Trash', { uid: true });
+        const trash = await this.resolveFolderPath(client, 'Trash');
+        await client.messageMove(uid, trash, { uid: true });
       }
     });
   }
@@ -583,36 +978,86 @@ export class ImapSmtpProvider implements IMailProvider, ICalendarProvider, ICont
 
   // --- Helpers ---
 
-  private mapParsedMessage(parsed: any, id: string, folderId: string, flags: any = []): EmailMessage {
-    // imapflow returns flags as a Set — normalise to an array.
-    const flagList = Array.isArray(flags) ? flags : Array.from(flags || []);
+  private mapEnvelopeMessage(
+    fetched: FetchMessageObject,
+    folderId: string,
+    snippet: string
+  ): EmailMessage {
+    const env = fetched.envelope;
+    const flagList = Array.isArray(fetched.flags) ? fetched.flags : Array.from(fetched.flags || []);
+    const fromList = extractEnvelopeAddresses(env?.from);
+    const toList = extractEnvelopeAddresses(env?.to);
+    const ccList = extractEnvelopeAddresses(env?.cc);
+
     return {
-      id,
-      threadId: parsed.references ? parsed.references[0] : undefined,
-      from: parsed.from ? { name: parsed.from.text, address: parsed.from.value[0]?.address } : { address: '' },
-      to: Array.isArray(parsed.to) ? parsed.to.map((t: any) => ({ name: t.name, address: t.address })) : parsed.to ? [{ name: parsed.to.name, address: parsed.to.address }] : [],
-      cc: Array.isArray(parsed.cc) ? parsed.cc.map((t: any) => ({ name: t.name, address: t.address })) : parsed.cc ? [{ name: parsed.cc.name, address: parsed.cc.address }] : [],
-      bcc: [],
-      subject: parsed.subject || '',
-      snippet: (parsed.text || '').substring(0, 200),
-      body: parsed.text || '',
-      htmlBody: parsed.html || undefined,
-      date: new Date(parsed.date || Date.now()).getTime(),
+      id: formatMessageId(folderId, fetched.uid),
+      folder: folderId,
+      from: fromList[0] || { address: '' },
+      to: toList,
+      cc: ccList,
+      subject: env?.subject || '',
+      snippet,
+      date: env?.date ? toTimestampMs(env.date) : toTimestampMs(fetched.internalDate),
       unread: !flagList.includes('\\Seen'),
-      starred: flagList.includes('\\Flagged') || false,
+      starred: flagList.includes('\\Flagged'),
+      flags: flagList,
+      hasAttachments: hasAttachmentsInStructure(fetched.bodyStructure),
       labelsOrFolders: [folderId],
-      attachments: parsed.attachments?.map((a: any) => ({
-        filename: a.filename || 'attachment',
-        mimeType: a.contentType,
-        size: a.size,
-        contentId: a.contentId,
-      })),
     };
   }
 
+  private mapParsedMessage(
+    parsed: any,
+    id: string,
+    folderId: string,
+    flags: any = [],
+    opts: { includeBody: boolean; snippetLength: number; internalDate?: Date | string }
+  ): EmailMessage {
+    const flagList = Array.isArray(flags) ? flags : Array.from(flags || []);
+    const fromList = extractMailparserAddresses(parsed.from);
+    const toList = extractMailparserAddresses(parsed.to);
+    const ccList = extractMailparserAddresses(parsed.cc);
+    const plainText = typeof parsed.text === 'string' ? parsed.text : undefined;
+    const htmlText = typeof parsed.html === 'string' ? parsed.html : undefined;
+    const attachments = parsed.attachments?.map((a: any) => ({
+      filename: a.filename || 'attachment',
+      mimeType: a.contentType,
+      size: a.size,
+      contentId: a.contentId,
+    }));
+
+    const base: EmailMessage = {
+      id,
+      folder: folderId,
+      from: fromList[0] || { address: '' },
+      to: toList,
+      cc: ccList,
+      subject: parsed.subject || '',
+      snippet: makeSnippet(plainText, htmlText, opts.snippetLength),
+      date: parsed.date ? toTimestampMs(parsed.date) : toTimestampMs(opts.internalDate),
+      unread: !flagList.includes('\\Seen'),
+      starred: flagList.includes('\\Flagged'),
+      flags: flagList,
+      hasAttachments: Boolean(attachments && attachments.length > 0),
+      labelsOrFolders: [folderId],
+    };
+
+    if (opts.includeBody) {
+      base.threadId = Array.isArray(parsed.references)
+        ? parsed.references[0]
+        : typeof parsed.references === 'string'
+          ? parsed.references
+          : undefined;
+      base.bcc = [];
+      base.body = plainText || '';
+      base.htmlBody = htmlText || undefined;
+      base.attachments = attachments;
+    }
+
+    return base;
+  }
+
   private mapFolderType(name: string, specialUse?: string): MailFolder['type'] {
-    // The server's own special-use attribute (RFC 6154) beats guessing from the display name,
-    // which is localised.
     if (specialUse) {
       const special = specialUse.toLowerCase();
       if (special === '\\sent') return 'sent';

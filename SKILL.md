@@ -228,10 +228,10 @@ failures return `isError: true` with an explanatory message.
 | Tool | Input | Notes |
 |---|---|---|
 | `mail.listFolders` | `{ accountId, folderId?, withUnreadCounts? }` | Exact per-folder counts; see §7 |
-| `mail.listMessages` | `{ accountId, folderId, limit?, cursor?, query? }` | `query` accepts provider syntax incl. `is:unread` |
-| `mail.getMessage` | `{ accountId, messageId }` | Full body, HTML, headers, attachment metadata |
-| `mail.sendMessage` | `{ accountId, to[], subject, body, cc?, bcc?, htmlBody?, inReplyTo? }` | Sender is `displayName <email>`; fails loudly if no address resolves |
-| `mail.searchMessages` | `{ accountId, query, limit?, cursor? }` | |
+| `mail.listMessages` | `{ accountId, folderId, limit?, cursor?, query?, since?, before?, unreadOnly?, includeBody?, snippetLength? }` | Defaults to headers + plain-text snippet (500 chars, max 2000, HTML stripped); pass `includeBody: true` for full bodies. `since`/`before` take ISO 8601 date/datetime. |
+| `mail.getMessage` | `{ accountId, messageId, folderId?, maxBodyChars? }` | Prefers `text/plain` (converts HTML-only to plain text); caps body at `maxBodyChars` (default 20000) with `truncated` flag |
+| `mail.sendMessage` | `{ accountId, to[], subject, body, cc?, bcc?, htmlBody?, inReplyTo? }` | Sender is `displayName <email>`; fails loudly if no address resolves. Appends a `\Seen` copy to Sent on IMAP/SMTP accounts. |
+| `mail.searchMessages` | `{ accountId, query, folderId?, limit?, cursor?, since?, before?, unreadOnly?, includeBody?, snippetLength? }` | Searches `folderId` (default `INBOX`, supports `Sent` etc.). Same header-only default and date/unread filters as `mail.listMessages`. |
 | `mail.moveMessage` | `{ accountId, messageId, folderId }` | |
 | `mail.setFlags` | `{ accountId, messageId, addFlags[], removeFlags[] }` | `\Seen`, `\Flagged`, `\Deleted` (provider-mapped) |
 | `mail.deleteMessage` | `{ accountId, messageId, permanent? }` | `permanent:false` → trash, `true` → hard delete |
@@ -241,10 +241,10 @@ failures return `isError: true` with an explanatory message.
 | Tool | Input |
 |---|---|
 | `calendar.listCalendars` | `{ accountId }` |
-| `calendar.listEvents` | `{ accountId, calendarId, timeMin, timeMax, limit?, cursor? }` — **epoch ms** |
+| `calendar.listEvents` | `{ accountId, calendarId, timeMin?, timeMax?, limit?, cursor?, includeRaw? }` — **epoch ms**, default `limit: 50`, parsed fields only (`includeRaw: true` for raw ICS), expands recurring events in range |
 | `calendar.getEvent` | `{ accountId, calendarId, eventId }` |
-| `calendar.createEvent` | `{ accountId, calendarId, summary, startAt, endAt, description?, location?, attendees[]?, allDay?, recurrenceRule? }` |
-| `calendar.updateEvent` | `{ accountId, calendarId, eventId, …patchable fields }` |
+| `calendar.createEvent` | `{ accountId, calendarId, summary, startAt, endAt, description?, location?, attendees[]?, allDay?, recurrenceRule?, timeZone?, alarmMinutesBefore? }` — `timeZone` defaults to `Australia/Sydney` (writes TZID, not UTC Z); `alarmMinutesBefore` writes `VALARM` |
+| `calendar.updateEvent` | `{ accountId, calendarId, eventId, …patchable fields, timeZone?, alarmMinutesBefore? }` |
 | `calendar.deleteEvent` | `{ accountId, calendarId, eventId }` |
 | `calendar.freeBusy` | `{ accountId, calendarIds[], timeMin, timeMax }` |
 

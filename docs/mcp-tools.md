@@ -60,22 +60,25 @@ Google note: per the Gmail API reference, each label from `labels.list` contains
 IMAP note: the connection is reused across calls (no connect/logout per call), timeouts are explicit (20s connect, 10s greeting, 60s socket), and the folder list is cached for 30s.
 
 ### `mail.listMessages`
-*Input:* `{ "accountId": "...", "folderId": "INBOX", "limit": 20, "cursor": "optional", "query": "optional" }`
-*Output:* `{ "items": [message envelopes], "nextCursor": "optional", "total": "optional" }`.
+*Input:* `{ "accountId": "...", "folderId": "INBOX", "limit": 20, "cursor": "optional", "query": "optional", "since": "2026-12-01", "before": "2026-12-31", "unreadOnly": false, "includeBody": false, "snippetLength": 500 }`
+*Output:* `{ "items": [message headers + snippet], "nextCursor": "optional", "total": "optional" }`.
+By default (`includeBody: false`), returns headers only (`id`, `folder`, `from`, `to`, `cc`, `subject`, `date`, `unread`, `starred`, `flags`, `hasAttachments`) plus a plain-text `snippet` (default 500 chars, max 2000, HTML stripped, whitespace collapsed). Pass `includeBody: true` to include full `body`/`htmlBody`. `since` and `before` accept ISO 8601 date or datetime values; `unreadOnly: true` maps to IMAP `UNSEEN`.
 Pass `nextCursor` into the next request's `cursor` to retrieve subsequent pages.
 
 `total` is only present when the provider can state a real count. It is **absent for Google**: Gmail's `resultSizeEstimate` is an estimate that returns the same round number for mailboxes of very different sizes, so it is not reported as a count. Use `mail.listFolders` for exact Google totals.
 
 ### `mail.getMessage`
-*Input:* `{ "accountId": "...", "messageId": "..." }`
-*Output:* full message incl. body/htmlBody, headers, attachments metadata
+*Input:* `{ "accountId": "...", "messageId": "...", "folderId": "optional", "maxBodyChars": 20000 }`
+*Output:* message with plain-text `body` (prefers `text/plain`; converts HTML-only messages to plain text), `truncated` boolean flag (capped at `maxBodyChars`, default 20000), fixed `from`/`to`/`cc`, flags, and attachments metadata.
 
 ### `mail.sendMessage`
 *Input:* `{ "accountId": "...", "to": [{"address": "..."}], "subject": "...", "body": "...", "cc": [], "bcc": [], "htmlBody": "...", "inReplyTo": "..." }`
+On IMAP/SMTP accounts, also appends a `\Seen` copy of the sent message to the Sent folder via IMAP `APPEND`.
 
 ### `mail.searchMessages`
-*Input:* `{ "accountId": "...", "query": "...", "limit": 20, "cursor": "optional" }`
-*Output:* `{ "items": [message envelopes], "nextCursor": "optional", "total": "optional" }`.
+*Input:* `{ "accountId": "...", "query": "...", "folderId": "INBOX", "limit": 20, "cursor": "optional", "since": "optional", "before": "optional", "unreadOnly": false, "includeBody": false, "snippetLength": 500 }`
+*Output:* `{ "items": [message headers + snippet], "nextCursor": "optional", "total": "optional" }`.
+Supports searching any folder via `folderId` (including `Sent`), date filtering (`since`/`before`), `unreadOnly`, and defaults to compact headers + snippet (`includeBody: false`).
 
 ### `mail.moveMessage`
 *Input:* `{ "accountId": "...", "messageId": "...", "folderId": "..." }`
@@ -96,18 +99,20 @@ Available for Google, Microsoft, Zoho and CalDAV. Not for IMAP/SMTP/CardDAV-only
 *Input:* `{ "accountId": "..." }`
 
 ### `calendar.listEvents`
-*Input:* `{ "accountId": "...", "calendarId": "primary", "timeMin": 1700000000000, "timeMax": 1705000000000, "limit": 100, "cursor": "optional" }`
-*Times are epoch **milliseconds**.
+*Input:* `{ "accountId": "...", "calendarId": "primary", "timeMin": 1700000000000, "timeMax": 1705000000000, "limit": 50, "cursor": "optional", "includeRaw": false }`
+*Times are epoch **milliseconds**. Default `limit` is 50.
 *Output:* `{ "items": [events], "nextCursor": "optional", "total": "optional" }`.
+CalDAV uses a `calendar-query` REPORT with `time-range` filtering and recurring-event expansion (`expand`). Returns parsed fields only (`uid`, `summary`, `location`, `start`, `end` in ISO 8601 with offset, `startAt`, `endAt`, `tzid`, `allDay`, `recurrenceId`, `status`, `attendees`); raw ICS is omitted unless `includeRaw: true`.
 
 ### `calendar.getEvent`
 *Input:* `{ "accountId": "...", "calendarId": "...", "eventId": "..." }`
 
 ### `calendar.createEvent`
-*Input:* `{ "accountId": "...", "calendarId": "primary", "summary": "Title", "startAt": ms, "endAt": ms, "description": "", "location": "", "attendees": [{"address": "..."}], "allDay": false, "recurrenceRule": "FREQ=WEEKLY" }`
+*Input:* `{ "accountId": "...", "calendarId": "primary", "summary": "Title", "startAt": ms, "endAt": ms, "description": "", "location": "", "attendees": [{"address": "..."}], "allDay": false, "recurrenceRule": "FREQ=WEEKLY", "timeZone": "Australia/Sydney", "alarmMinutesBefore": 15 }`
+Writes `DTSTART`/`DTEND` with `TZID` (default `Australia/Sydney`) rather than UTC `Z`. Optional `alarmMinutesBefore` writes a `VALARM`.
 
 ### `calendar.updateEvent`
-*Input:* `{ "accountId": "...", "calendarId": "...", "eventId": "...", "summary": "..." }` (any patchable field)
+*Input:* `{ "accountId": "...", "calendarId": "...", "eventId": "...", "summary": "...", "timeZone": "Australia/Sydney", "alarmMinutesBefore": 15 }` (any patchable field)
 
 ### `calendar.deleteEvent`
 *Input:* `{ "accountId": "...", "calendarId": "...", "eventId": "..." }`

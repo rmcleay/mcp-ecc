@@ -1,0 +1,86 @@
+# Build and test mcp-ecc, then build the Docker image, push it to Forgejo's
+# container registry, and optionally ask Portainer to redeploy the stack.
+#
+# Repo secrets (Settings -> Actions -> Secrets):
+#   CI_TOKEN           Forgejo access token with read:repository and write:package
+#   PORTAINER_WEBHOOK  the mcp-ecc stack's webhook URL (optional; skipped if unset)
+#
+# Runs on the forgejo-runner's docker-in-docker daemon; built for the host's arch.
+
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: docker
+    container:
+      image: node:26-alpine
+    env:
+      FORGEJO_HOST: projects.fearthecow.net
+      CI_TOKEN: ${{ secrets.CI_TOKEN }}
+    steps:
+      - name: Check out
+        run: |
+          if [ -z "$CI_TOKEN" ]; then
+            echo "The CI_TOKEN secret is empty: add a Forgejo access token (read:repository, write:package) as a repo secret named CI_TOKEN" >&2
+            exit 1
+          fi
+          apk add --no-cache git python3 make g++
+          git clone --depth 1 --branch "$GITHUB_REF_NAME" \
+            "https://${GITHUB_REPOSITORY_OWNER}:${CI_TOKEN}@${FORGEJO_HOST}/${GITHUB_REPOSITORY}.git" src
+
+      - name: Install, build and test
+        working-directory: src
+        run: |
+          npm ci --legacy-peer-deps
+          npm run clean && npm run build
+          node --test tests/*.test.cjs tests/*.test.mjs
+
+  build:
+    needs: test
+    runs-on: docker
+    container:
+      image: docker:28-cli
+    env:
+      FORGEJO_HOST: projects.fearthecow.net
+      CI_TOKEN: ${{ secrets.CI_TOKEN }}
+      PORTAINER_WEBHOOK: ${{ secrets.PORTAINER_WEBHOOK }}
+    steps:
+      - name: Check out
+        run: |
+          if [ -z "$CI_TOKEN" ]; then
+            echo "The CI_TOKEN secret is empty: add a Forgejo access token (read:repository, write:package) as a repo secret named CI_TOKEN" >&2
+            exit 1
+          fi
+          apk add --no-cache git
+          git clone --depth 1 --branch "$GITHUB_REF_NAME" \
+            "https://${GITHUB_REPOSITORY_OWNER}:${CI_TOKEN}@${FORGEJO_HOST}/${GITHUB_REPOSITORY}.git" src
+
+      - name: Build and push
+        working-directory: src
+        run: |
+          image="${FORGEJO_HOST}/${GITHUB_REPOSITORY}"
+          short_sha="$(echo "$GITHUB_SHA" | cut -c1-12)"
+          echo "$CI_TOKEN" | docker login "$FORGEJO_HOST" -u "$GITHUB_REPOSITORY_OWNER" --password-stdin
+          set -- -f Dockerfile \
+            --label "org.opencontainers.image.source=https://${FORGEJO_HOST}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "${image}:latest" -t "${image}:${short_sha}"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            set -- "$@" -t "${image}:${GITHUB_REF_NAME}"
+          fi
+          docker build "$@" .
+          docker push --all-tags "$image"
+
+      - name: Redeploy on Portainer
+        run: |
+          if [ -z "$PORTAINER_WEBHOOK" ]; then
+            echo "No PORTAINER_WEBHOOK secret; skipping redeploy"
+            exit 0
+          fi
+          wget -q -O- --post-data='' "$PORTAINER_WEBHOOK"

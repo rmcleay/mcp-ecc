@@ -86,6 +86,7 @@ export interface User {
 
 export interface EmailMessage {
   id: string;
+  folder?: string;
   threadId?: string;
   from: EmailAddress;
   to: EmailAddress[];
@@ -95,9 +96,12 @@ export interface EmailMessage {
   snippet?: string;
   body?: string; // Plain text
   htmlBody?: string;
+  truncated?: boolean;
   date: number; // Unix ms
   unread: boolean;
   starred: boolean;
+  flags?: string[];
+  hasAttachments?: boolean;
   labelsOrFolders: string[];
   attachments?: EmailAttachment[];
   headers?: Record<string, string>;
@@ -161,12 +165,17 @@ export interface MailFolder {
 export interface CalendarEvent {
   id: string;
   calendarId: string;
+  uid?: string;
   summary: string;
   description?: string;
   location?: string;
+  start?: string; // ISO 8601 with offset (or YYYY-MM-DD for all-day)
+  end?: string; // ISO 8601 with offset (or YYYY-MM-DD for all-day)
   startAt: number; // Unix ms
   endAt: number; // Unix ms
+  tzid?: string;
   allDay: boolean;
+  recurrenceId?: string;
   status: 'confirmed' | 'tentative' | 'cancelled';
   attendees?: EmailAddress[];
   recurrenceRule?: string; // RRULE
@@ -227,7 +236,7 @@ export interface PaginatedResult<T> {
 export interface IMailProvider {
   listFolders(options?: ListFoldersOptions): Promise<MailFolder[]>;
   listMessages(folderId: string, options?: ListMessagesOptions): Promise<PaginatedResult<EmailMessage>>;
-  getMessage(messageId: string): Promise<EmailMessage>;
+  getMessage(messageId: string, options?: GetMessageOptions): Promise<EmailMessage>;
   sendMessage(message: SendMessageInput): Promise<EmailMessage>;
   searchMessages(query: string, options?: SearchOptions): Promise<PaginatedResult<EmailMessage>>;
   moveMessage(messageId: string, folderId: string): Promise<void>;
@@ -240,6 +249,16 @@ export interface ListMessagesOptions {
   cursor?: string;
   query?: string;
   unreadOnly?: boolean;
+  since?: string;
+  before?: string;
+  includeBody?: boolean;
+  snippetLength?: number;
+}
+
+export interface GetMessageOptions {
+  folderId?: string;
+  maxBodyChars?: number;
+  includeHtml?: boolean;
 }
 
 /**
@@ -276,6 +295,12 @@ export interface ListFoldersOptions {
 export interface SearchOptions {
   limit?: number;
   cursor?: string;
+  folderId?: string;
+  unreadOnly?: boolean;
+  since?: string;
+  before?: string;
+  includeBody?: boolean;
+  snippetLength?: number;
 }
 
 export interface SendMessageInput {
@@ -306,6 +331,7 @@ export interface ListEventsOptions {
   limit?: number;
   cursor?: string;
   query?: string;
+  includeRaw?: boolean;
 }
 
 export interface CreateEventInput {
@@ -317,6 +343,8 @@ export interface CreateEventInput {
   attendees?: EmailAddress[];
   allDay?: boolean;
   recurrenceRule?: string;
+  timeZone?: string;
+  alarmMinutesBefore?: number;
 }
 
 export interface UpdateEventInput {
@@ -328,6 +356,9 @@ export interface UpdateEventInput {
   attendees?: EmailAddress[];
   status?: 'confirmed' | 'tentative' | 'cancelled';
   allDay?: boolean;
+  recurrenceRule?: string;
+  timeZone?: string;
+  alarmMinutesBefore?: number;
 }
 
 export interface FreeBusyResult {

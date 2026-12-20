@@ -10,87 +10,76 @@ import type {
   UpdateEventInput,
   PaginatedResult,
 } from '@mcp-ecc/core';
+import {
+  DEFAULT_TIME_ZONE,
+  buildIcs,
+  extractAlarmMinutesBefore,
+  parseIcsEvents,
+  toCaldavUtcTimestamp,
+} from './ics.js';
 
-// Minimal ICS escaping helpers (RFC 5545)
-function icsEscape(value: string): string {
-  return value
-    .replace(/\\/g, '\\\\')
-    .replace(/;/g, '\\;')
-    .replace(/,/g, '\\,')
-    .replace(/\r?\n/g, '\\n');
-}
+export {
+  DEFAULT_TIME_ZONE,
+  buildIcs,
+  buildVTimezoneLines,
+  extractAlarmMinutesBefore,
+  formatIsoDateTimeWithOffset,
+  formatIsoOffset,
+  formatUtcMsInZone,
+  getIanaOffsetMinutes,
+  icsEscape,
+  icsUnescape,
+  isValidIanaTimeZone,
+  parseIcsComponents,
+  parseIcsDurationMs,
+  parseIcsEvents,
+  parseIcsLine,
+  resolveIanaTimeZone,
+  toCaldavUtcTimestamp,
+  unfoldIcs,
+  utcMsToWallClock,
+  wallClockToUtcInIana,
+} from './ics.js';
 
-function toIcsDateTime(ms: number, allDay = false): string {
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const date = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}`;
-  if (allDay) return date;
-  return `${date}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
-}
+const DEFAULT_LIST_EVENTS_LIMIT = 50;
 
-function buildIcs(event: CreateEventInput, uid?: string): string {
-  const eventUid = uid || `${event.summary ? event.summary.replace(/[^a-zA-Z0-9]+/g, '-').slice(0, 32) : 'event'}-${Date.now()}`;
-  const lines = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//mcp-ecc//CalDAV//EN',
-    'BEGIN:VEVENT',
-    `UID:${eventUid}`,
-    `DTSTAMP:${toIcsDateTime(Date.now())}`,
-    `DTSTART:${toIcsDateTime(event.startAt, event.allDay)}`,
-    `DTEND:${toIcsDateTime(event.endAt, event.allDay)}`,
-    `SUMMARY:${icsEscape(event.summary || 'Event')}`,
-  ];
-  if (event.description) lines.push(`DESCRIPTION:${icsEscape(event.description)}`);
-  if (event.location) lines.push(`LOCATION:${icsEscape(event.location)}`);
-  if (event.allDay) lines.push('X-MICROSOFT-CDO-ALLDAYEVENT:TRUE');
-  for (const a of event.attendees || []) {
-    lines.push(`ATTENDEE;CN=${icsEscape(a.name || a.address)}:mailto:${a.address}`);
+function extractDavText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (typeof obj._cdata === 'string') return obj._cdata;
+    if (typeof obj._text === 'string') return obj._text;
   }
-  lines.push('END:VEVENT', 'END:VCALENDAR');
-  return lines.join('\r\n');
+  return undefined;
 }
 
-function parseIcs(data: string, url: string, etag?: string): CalendarEvent {
-  const field = (name: string): string => {
-    const m = data.match(new RegExp(`^${name}[:;](.*)$`, 'm'));
-    if (!m) return '';
-    // strip trailing param of the form ;key=value
-    const val = m[1];
-    if (val.includes(';') && !val.includes(':')) return val.split(';')[0];
-    return val.trim();
-  };
-  const dateTime = (name: string): number => {
-    const raw = field(name);
-    if (!raw) return Date.now();
-    // 20260901T120000Z or 20260901 (all-day)
-    const m = raw.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?/);
-    if (!m) return Date.now();
-    if (m[4] === undefined) {
-      return Date.UTC(+m[1], +m[2] - 1, +m[3]);
+function ensureTrailingSlash(url: string): string {
+  return url.endsWith('/') ? url : `${url}/`;
+}
+
+function overlapsTimeRange(ev: CalendarEvent, timeMin?: number, timeMax?: number): boolean {
+  if (timeMin !== undefined) {
+    if (ev.startAt === ev.endAt) {
+      if (ev.startAt < timeMin) return false;
+    } else if (ev.endAt <= timeMin) {
+      return false;
     }
-    return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
-  };
-  const isAllDay = field('DTSTART').length === 8;
-  return {
-    id: url,
-    calendarId: url.split('/').slice(0, -1).join('/'),
-    summary: field('SUMMARY') || 'No Title',
-    description: field('DESCRIPTION') || undefined,
-    location: field('LOCATION') || undefined,
-    startAt: dateTime('DTSTART'),
-    endAt: dateTime('DTEND'),
-    allDay: isAllDay,
-    status: 'confirmed' as CalendarEvent['status'],
-    attendees: [],
-    raw: { url, etag, ics: data },
-  };
+  }
+  if (timeMax !== undefined) {
+    if (ev.startAt >= timeMax) return false;
+  }
+  return true;
 }
 
 export class CalDAVProvider implements ICalendarProvider {
   private clientPromise: Promise<any> | null = null;
+  private readonly username: string;
 
-  constructor(private accountId: string, private credentials: AccountCredentials) {}
+  constructor(private accountId: string, private credentials: AccountCredentials) {
+    const config = credentials.config || {};
+    const str = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+    this.username = str(config.username) || str(config.email) || accountId;
+  }
 
   private getServerUrl(): string {
     const url = this.credentials.config?.caldavUrl || this.credentials.config?.davUrl;
@@ -102,7 +91,7 @@ export class CalDAVProvider implements ICalendarProvider {
       this.clientPromise = createDAVClient({
         serverUrl: this.getServerUrl(),
         credentials: {
-          username: this.accountId,
+          username: this.username,
           password: this.credentials.appPassword || '',
         },
         authMethod: 'Basic',
@@ -114,7 +103,18 @@ export class CalDAVProvider implements ICalendarProvider {
 
   private async getCalendars(): Promise<DAVCalendar[]> {
     const client = await this.getClient();
-    const account = await client.createAccount({ account: { serverUrl: this.getServerUrl(), accountType: 'caldav', credentials: { username: this.accountId, password: this.credentials.appPassword || '' } }, loadCollections: false, loadObjects: false });
+    const account = await client.createAccount({
+      account: {
+        serverUrl: this.getServerUrl(),
+        accountType: 'caldav',
+        credentials: {
+          username: this.username,
+          password: this.credentials.appPassword || '',
+        },
+      },
+      loadCollections: false,
+      loadObjects: false,
+    });
     // tsdav's exported fetchCalendars is broken (raw propfind returns empty
     // props) — discover calendars via the client's working propfind instead.
     const res = await client.propfind({
@@ -138,9 +138,9 @@ export class CalDAVProvider implements ICalendarProvider {
       else if (compSet?.comp?._attributes?.name) comps.push(compSet.comp._attributes.name);
       cals.push({
         url: new URL(r.href || '', account.rootUrl || this.getServerUrl()).href,
-        displayName: typeof r.props?.displayname === 'string' ? r.props.displayname : (r.props?.displayname as any)?._cdata || undefined,
-        description: typeof r.props?.calendarDescription === 'string' ? r.props.calendarDescription : undefined,
-        calendarColor: typeof r.props?.calendarColor === 'string' ? r.props.calendarColor : undefined,
+        displayName: extractDavText(r.props?.displayname),
+        description: extractDavText(r.props?.calendarDescription),
+        calendarColor: extractDavText(r.props?.calendarColor),
         components: comps,
       });
     }
@@ -151,7 +151,10 @@ export class CalDAVProvider implements ICalendarProvider {
     const cals = await this.getCalendars();
     return cals.map(cal => ({
       id: cal.url,
-      name: typeof cal.displayName === 'string' ? cal.displayName : cal.url.split('/').filter(Boolean).pop() || 'Calendar',
+      name:
+        typeof cal.displayName === 'string'
+          ? cal.displayName
+          : cal.url.split('/').filter(Boolean).pop() || 'Calendar',
       description: cal.description,
       color: cal.calendarColor,
       primary: false,
@@ -161,116 +164,277 @@ export class CalDAVProvider implements ICalendarProvider {
     }));
   }
 
-  async listEvents(calendarId: string, options: ListEventsOptions = {}): Promise<PaginatedResult<CalendarEvent>> {
+  async listEvents(
+    calendarId: string,
+    options: ListEventsOptions = {}
+  ): Promise<PaginatedResult<CalendarEvent>> {
     const client = await this.getClient();
-    // List .ics objects in the calendar via PROPFIND (tsdav's
-    // fetchCalendarObjects fails without auth headers).
-    const res = await client.propfind({
-      url: calendarId,
-      props: { 'd:resourcetype': {}, 'd:getetag': {} },
-      depth: '1',
-    });
-    const events: CalendarEvent[] = [];
-    for (const r of res) {
-      const href = r.href || '';
-      if (!href.endsWith('.ics')) continue;
-      const rt = r.props?.resourcetype as Record<string, unknown> | undefined;
-      if (rt && Object.keys(rt).length > 0) continue; // collection, not object
-      try {
-        const ics = await this.fetchObject(calendarId, href);
-        if (!ics) continue;
-        const ev = parseIcs(ics, new URL(href, calendarId).href, r.props?.getetag as string | undefined);
-        if (options.timeMin && ev.endAt < options.timeMin) continue;
-        if (options.timeMax && ev.startAt > options.timeMax) continue;
-        events.push(ev);
-      } catch (e) {
-        console.error(`Failed to fetch calendar object ${href}:`, e);
+    const includeRaw = options.includeRaw === true;
+    const limit = options.limit ?? DEFAULT_LIST_EVENTS_LIMIT;
+
+    const timeRangeAttrs: Record<string, string> = {};
+    if (typeof options.timeMin === 'number' && Number.isFinite(options.timeMin)) {
+      timeRangeAttrs.start = toCaldavUtcTimestamp(options.timeMin);
+    }
+    if (typeof options.timeMax === 'number' && Number.isFinite(options.timeMax)) {
+      timeRangeAttrs.end = toCaldavUtcTimestamp(options.timeMax);
+    }
+
+    const canExpand =
+      typeof options.timeMin === 'number' &&
+      Number.isFinite(options.timeMin) &&
+      typeof options.timeMax === 'number' &&
+      Number.isFinite(options.timeMax) &&
+      options.timeMax > options.timeMin;
+
+    const expandAttrs = canExpand
+      ? {
+          start: toCaldavUtcTimestamp(options.timeMin!),
+          end: toCaldavUtcTimestamp(options.timeMax!),
+        }
+      : undefined;
+
+    const filters = [
+      {
+        'comp-filter': {
+          _attributes: { name: 'VCALENDAR' },
+          'comp-filter': {
+            _attributes: { name: 'VEVENT' },
+            ...(Object.keys(timeRangeAttrs).length > 0
+              ? { 'time-range': { _attributes: timeRangeAttrs } }
+              : {}),
+          },
+        },
+      },
+    ];
+
+    const runQuery = async (withExpand: boolean) =>
+      client.calendarQuery({
+        url: calendarId,
+        props: {
+          'd:getetag': {},
+          'c:calendar-data':
+            withExpand && expandAttrs
+              ? { 'c:expand': { _attributes: expandAttrs } }
+              : {},
+        },
+        filters,
+        depth: '1',
+      });
+
+    let responses: any[];
+    try {
+      responses = await runQuery(Boolean(expandAttrs));
+      // Some servers return an empty or error status when <c:expand> is rejected.
+      if (expandAttrs && Array.isArray(responses) && responses.length > 0 && responses.every(r => r.status && r.status >= 400)) {
+        responses = await runQuery(false);
+      }
+    } catch (err) {
+      if (expandAttrs) {
+        responses = await runQuery(false);
+      } else {
+        throw err;
       }
     }
+
+    const baseUrl = ensureTrailingSlash(calendarId);
+    const expandRange = canExpand
+      ? { timeMin: options.timeMin!, timeMax: options.timeMax! }
+      : undefined;
+
+    const events: CalendarEvent[] = [];
+    for (const r of responses || []) {
+      if (r.status && r.status >= 400) continue;
+      const ics = extractDavText(r.props?.calendarData);
+      if (!ics) continue;
+      const href = r.href || '';
+      const url = href ? new URL(href, baseUrl).href : calendarId;
+      const etag = extractDavText(r.props?.getetag);
+      try {
+        const parsed = parseIcsEvents(ics, url, { etag, includeRaw, expandRange });
+        for (const ev of parsed) {
+          if (!overlapsTimeRange(ev, options.timeMin, options.timeMax)) continue;
+          events.push(ev);
+        }
+      } catch (e) {
+        console.error(`Failed to parse calendar object ${href}:`, e);
+      }
+    }
+
     events.sort((a, b) => a.startAt - b.startAt);
     const offset = options.cursor ? Number(options.cursor) : 0;
-    const items = options.limit ? events.slice(offset, offset + options.limit) : events.slice(offset);
-    return { items, nextCursor: offset + items.length < events.length ? String(offset + items.length) : undefined, total: events.length };
+    const items = limit > 0 ? events.slice(offset, offset + limit) : [];
+    return {
+      items,
+      nextCursor: offset + items.length < events.length ? String(offset + items.length) : undefined,
+      total: events.length,
+    };
   }
 
-  private async fetchObject(calendarId: string, href: string): Promise<string | null> {
+  private async fetchObject(url: string): Promise<{ ics: string; etag?: string } | null> {
     const client = await this.getClient();
-    const url = new URL(href, calendarId).href;
     const res = await client.davRequest({ url, init: { method: 'GET' } });
     const first = Array.isArray(res) ? res[0] : res;
-    if (!first) return null;
-    // tsdav returns the raw body string in `first.raw` (or a Response in
-    // newer versions).
-    if (typeof first.raw === 'string' && first.raw.length > 0) return first.raw;
-    if (first.raw && typeof first.raw.text === 'function') {
-      return await first.raw.text();
+    if (!first || (first.status && first.status >= 400)) return null;
+
+    let etag: string | undefined;
+    if (first.headers && typeof first.headers.get === 'function') {
+      etag = first.headers.get('etag') || undefined;
+    } else if (first.props?.getetag) {
+      etag = extractDavText(first.props.getetag);
     }
-    return (first as any).data || (first as any).body || (first as any).text || null;
+
+    if (typeof first.raw === 'string' && first.raw.length > 0) {
+      return { ics: first.raw, etag };
+    }
+    if (first.raw && typeof first.raw.text === 'function') {
+      return { ics: await first.raw.text(), etag };
+    }
+    const text = (first as any).data || (first as any).body || (first as any).text;
+    return typeof text === 'string' && text.length > 0 ? { ics: text, etag } : null;
   }
 
   async getEvent(calendarId: string, eventId: string): Promise<CalendarEvent> {
-    const events = (await this.listEvents(calendarId)).items;
-    const ev = events.find((e: CalendarEvent) => e.id === eventId);
-    if (!ev) throw new Error(`Event not found: ${eventId}`);
-    return ev;
+    const client = await this.getClient();
+    const baseUrl = ensureTrailingSlash(calendarId);
+
+    // Direct URL or .ics resource fetch
+    if (/^https?:\/\//i.test(eventId) || eventId.endsWith('.ics')) {
+      const targetUrl = /^https?:\/\//i.test(eventId) ? eventId : new URL(eventId, baseUrl).href;
+      const fetched = await this.fetchObject(targetUrl);
+      if (fetched) {
+        const events = parseIcsEvents(fetched.ics, targetUrl, { etag: fetched.etag, includeRaw: true });
+        if (events.length > 0) return events[0];
+      }
+    }
+
+    // Fallback: CalDAV calendar-query by UID
+    const responses = await client.calendarQuery({
+      url: calendarId,
+      props: { 'd:getetag': {}, 'c:calendar-data': {} },
+      filters: [
+        {
+          'comp-filter': {
+            _attributes: { name: 'VCALENDAR' },
+            'comp-filter': {
+              _attributes: { name: 'VEVENT' },
+              'prop-filter': {
+                _attributes: { name: 'UID' },
+                'text-match': { _text: eventId },
+              },
+            },
+          },
+        },
+      ],
+      depth: '1',
+    });
+
+    for (const r of responses || []) {
+      const ics = extractDavText(r.props?.calendarData);
+      if (!ics) continue;
+      const url = r.href ? new URL(r.href, baseUrl).href : eventId;
+      const etag = extractDavText(r.props?.getetag);
+      const events = parseIcsEvents(ics, url, { etag, includeRaw: true });
+      if (events.length > 0) return events[0];
+    }
+
+    throw new Error(`Event not found: ${eventId}`);
   }
 
   async createEvent(calendarId: string, event: CreateEventInput): Promise<CalendarEvent> {
     const client = await this.getClient();
     const ics = buildIcs(event);
     const filename = `mcp-ecc-${Date.now()}.ics`;
-    const url = `${calendarId.endsWith('/') ? calendarId : calendarId + '/'}${filename}`;
+    const url = `${ensureTrailingSlash(calendarId)}${filename}`;
     await client.createObject({
       url,
       data: ics,
       headers: { 'Content-Type': 'text/calendar; charset=utf-8' },
     });
-    return parseIcs(ics, url);
+    const parsed = parseIcsEvents(ics, url, { includeRaw: false });
+    if (parsed.length === 0) {
+      throw new Error('Failed to parse newly created ICS event');
+    }
+    return parsed[0];
   }
 
-  async updateEvent(calendarId: string, eventId: string, patches: UpdateEventInput): Promise<CalendarEvent> {
+  async updateEvent(
+    calendarId: string,
+    eventId: string,
+    patches: UpdateEventInput
+  ): Promise<CalendarEvent> {
     const client = await this.getClient();
     const existing = await this.getEvent(calendarId, eventId);
-    const merged: CreateEventInput = {
+    const existingIcs = existing.raw?.ics as string | undefined;
+    const existingAlarm = existingIcs ? extractAlarmMinutesBefore(existingIcs) : undefined;
+
+    const merged = {
       summary: patches.summary ?? existing.summary,
       description: patches.description !== undefined ? patches.description : existing.description,
       location: patches.location !== undefined ? patches.location : existing.location,
       startAt: patches.startAt ?? existing.startAt,
       endAt: patches.endAt ?? existing.endAt,
       allDay: patches.allDay ?? existing.allDay,
+      attendees: patches.attendees !== undefined ? patches.attendees : existing.attendees,
+      status: patches.status ?? existing.status,
+      recurrenceRule:
+        patches.recurrenceRule !== undefined ? patches.recurrenceRule : existing.recurrenceRule,
+      timeZone: patches.timeZone ?? existing.tzid ?? DEFAULT_TIME_ZONE,
+      alarmMinutesBefore:
+        patches.alarmMinutesBefore !== undefined ? patches.alarmMinutesBefore : existingAlarm,
     };
-    const ics = buildIcs(merged, (existing.raw?.ics as string | undefined)?.match(/^UID:(.*)$/m)?.[1]?.trim());
+
+    const uid = existing.uid || existingIcs?.match(/^UID:(.*)$/m)?.[1]?.trim();
+    const ics = buildIcs(merged, uid);
+    const targetUrl = (existing.raw?.url as string | undefined) || eventId;
     const resp = await client.updateObject({
-      url: eventId,
+      url: targetUrl,
       data: ics,
       etag: existing.raw?.etag as string | undefined,
       headers: { 'Content-Type': 'text/calendar; charset=utf-8' },
     });
     if (resp && resp.status && resp.status >= 400) {
-      throw new Error(`CalDAV update failed: ${resp.status} ${resp.statusText || ''} ${typeof resp.raw === 'string' ? resp.raw.slice(0, 120) : ''}`);
+      throw new Error(
+        `CalDAV update failed: ${resp.status} ${resp.statusText || ''} ${
+          typeof resp.raw === 'string' ? resp.raw.slice(0, 120) : ''
+        }`
+      );
     }
-    return parseIcs(ics, eventId);
+    const parsed = parseIcsEvents(ics, targetUrl, { includeRaw: false });
+    if (parsed.length === 0) {
+      throw new Error('Failed to parse updated ICS event');
+    }
+    return parsed[0];
   }
 
   async deleteEvent(calendarId: string, eventId: string): Promise<void> {
     const client = await this.getClient();
     const existing = await this.getEvent(calendarId, eventId);
+    const targetUrl = (existing.raw?.url as string | undefined) || eventId;
     const resp = await client.deleteObject({
-      url: eventId,
+      url: targetUrl,
       etag: existing.raw?.etag as string | undefined,
     });
     if (resp && resp.status && resp.status >= 400) {
-      throw new Error(`CalDAV delete failed: ${resp.status} ${resp.statusText || ''} ${typeof resp.raw === 'string' ? resp.raw.slice(0, 120) : ''}`);
+      throw new Error(
+        `CalDAV delete failed: ${resp.status} ${resp.statusText || ''} ${
+          typeof resp.raw === 'string' ? resp.raw.slice(0, 120) : ''
+        }`
+      );
     }
   }
 
-  async freeBusy(calendarIds: string[], timeMin: number, timeMax: number): Promise<Array<{ calendarId: string; busy: Array<{ start: number; end: number }> }>> {
+  async freeBusy(
+    calendarIds: string[],
+    timeMin: number,
+    timeMax: number
+  ): Promise<Array<{ calendarId: string; busy: Array<{ start: number; end: number }> }>> {
     const results = [];
     for (const calendarId of calendarIds) {
-      const events = (await this.listEvents(calendarId, { timeMin, timeMax })).items;
+      const events = (await this.listEvents(calendarId, { timeMin, timeMax, limit: 1000 })).items;
       results.push({
         calendarId,
-        busy: events.map((e: any) => ({ start: e.startAt, end: e.endAt })),
+        busy: events.map(e => ({ start: e.startAt, end: e.endAt })),
       });
     }
     return results;
